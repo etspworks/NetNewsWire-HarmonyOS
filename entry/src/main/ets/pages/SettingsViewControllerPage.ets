@@ -58,6 +58,9 @@ import {
 const DOMAIN: number = 0x0001;
 const TAG: string = 'SettingsViewControllerPage';
 
+// Exports with the same account name share a cache file, even across Settings instances.
+let exportInProgress: boolean = false;
+
 /** Shared/HelpURL.swift. */
 class HelpURL {
   static readonly helpHome: string = 'https://netnewswire.com/help/';
@@ -572,58 +575,70 @@ struct SettingsViewControllerPage {
   /** exportOPMLDocumentPicker() — write Subscriptions-<Account>.opml, then hand it over. */
   private exportOPMLDocumentPicker(): void {
     const account: AccountService | undefined = this.opmlAccount;
-    if (account === undefined) {
+    if (account === undefined || exportInProgress) {
       return;
     }
+    exportInProgress = true;
+    this.writeExportedOPML(account)
+      .catch((err: Error): void => {
+        hilog.error(DOMAIN, TAG, 'writing the exported OPML failed: %{public}s', String(err));
+        this.presentError('OPML Export Error', String(err));
+      })
+      .finally((): void => {
+        exportInProgress = false;
+      });
+  }
+
+  private async writeExportedOPML(account: AccountService): Promise<void> {
     const accountName: string = account.nameForDisplay.split(' ').join('').trim();
     const filename: string = 'Subscriptions-' + accountName + '.opml';
-    const tempFile: string = AppContext.cacheSubfolder('opml') + '/' + filename;
+    const folder: string = AppContext.cacheFolder() + '/opml';
+    const tempFile: string = folder + '/' + filename;
     const activityID: number = account.logActivityStart(ActivityKindType.exportOPML, filename);
-    let file: fs.File | undefined = undefined;
     try {
       const contents: string = opmlDocumentString(filename, account.opmlString());
-      file = fs.openSync(tempFile, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE
+      if (!await fs.access(folder)) {
+        await fs.mkdir(folder, true);
+      }
+      const file: fs.File = await fs.open(tempFile, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE
         | fs.OpenMode.TRUNC);
-      fs.writeSync(file.fd, contents);
+      try {
+        await fs.write(file.fd, contents);
+      } finally {
+        await fs.close(file);
+      }
       account.logActivityComplete(activityID);
     } catch (e) {
       account.logActivityFail(activityID, new Error(String(e)));
       this.presentError('OPML Export Error', String(e));
       return;
-    } finally {
-      if (file !== undefined) {
-        fs.closeSync(file);
-      }
     }
-    this.saveExportedOPML(tempFile, filename);
+    if (this.overlayShown) {
+      await this.saveExportedOPML(tempFile, filename);
+    }
   }
 
-  private saveExportedOPML(tempFile: string, filename: string): void {
+  private async saveExportedOPML(tempFile: string, filename: string): Promise<void> {
     const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
     options.newFileNames = [filename];
     const documentPicker: picker.DocumentViewPicker =
       new picker.DocumentViewPicker(this.uiAbilityContext());
-    documentPicker.save(options)
-      .then((uris: string[]) => {
-        if (uris.length === 0) {
-          return;
-        }
-        let destination: fs.File | undefined = undefined;
-        try {
-          destination = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-          fs.copyFileSync(tempFile, destination.fd);
-        } catch (e) {
-          hilog.error(DOMAIN, TAG, 'writing the exported OPML failed: %{public}s', String(e));
-          this.presentError('OPML Export Error', String(e));
-        } finally {
-          if (destination !== undefined) {
-            fs.closeSync(destination);
-          }
-        }
-      })
-      .catch((err: BusinessError) => {
-        hilog.warn(DOMAIN, TAG, 'document save failed: %{public}s', err.message);
-      });
+    let uris: string[];
+    try {
+      uris = await documentPicker.save(options);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'document save failed: %{public}s', String(e));
+      return;
+    }
+    if (uris.length === 0) {
+      return;
+    }
+    const destination: fs.File = await fs.open(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    try {
+      await fs.copyFile(tempFile, destination.fd);
+    } finally {
+      await fs.close(destination);
+    }
   }
 
   private pickRefreshInterval(): void {
